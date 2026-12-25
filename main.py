@@ -1,8 +1,10 @@
 
 import os
-from fastapi import FastAPI, Request, HTTPException
+
+from fastapi import FastAPI, Request, HTTPException, Header
 from aiogram import Bot
 from aiogram.types import Update
+
 from bot import dp
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -15,14 +17,25 @@ app = FastAPI(
     version="1.0.0"
 )
 
+
 @app.on_event("startup")
 async def startup():
-    if bot and SECRET:
-        base_url = os.getenv("RENDER_EXTERNAL_URL")
-        if base_url:
-            await bot.set_webhook(
-                url=f"{base_url}/telegram/webhook/{SECRET}"
-            )
+    if not bot:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is missing")
+
+    if not SECRET:
+        raise RuntimeError("TELEGRAM_WEBHOOK_SECRET is missing")
+
+    base_url = os.getenv("RENDER_EXTERNAL_URL")
+
+    if not base_url:
+        raise RuntimeError("RENDER_EXTERNAL_URL is missing")
+
+    await bot.set_webhook(
+        url=f"{base_url}/telegram/webhook",
+        secret_token=SECRET
+    )
+
 
 @app.get("/")
 async def home():
@@ -32,9 +45,11 @@ async def home():
         "status": "running"
     }
 
+
 @app.get("/health")
 async def health():
     return {"status": "healthy"}
+
 
 @app.get("/about")
 async def about():
@@ -44,16 +59,25 @@ async def about():
         "purpose": "Weather alert information from MMS"
     }
 
-@app.post("/telegram/webhook/{secret}")
-async def telegram_webhook(secret: str, request: Request):
-    if not SECRET or secret != SECRET:
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: str = Header(None)
+):
+    if not SECRET or x_telegram_bot_api_secret_token != SECRET:
         raise HTTPException(status_code=403)
 
     if not bot:
         raise HTTPException(status_code=503)
 
     data = await request.json()
-    update = Update.model_validate(data, context={"bot": bot})
+
+    update = Update.model_validate(
+        data,
+        context={"bot": bot}
+    )
+
     await dp.feed_update(bot, update)
 
     return {"ok": True}
