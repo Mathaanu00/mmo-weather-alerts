@@ -28,3 +28,7 @@ async def run_bot():
         await dp.start_polling(bot)
     finally:
         await bot.session.close()
+        
+        if __name__ == "__main__":
+    import asyncio
+    asyncio.run(run_bot())
