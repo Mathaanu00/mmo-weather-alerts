@@ -6,6 +6,7 @@ from aiogram import Bot
 from aiogram.types import Update
 
 from bot import dp
+from weather import get_weather_alerts
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET")
@@ -58,6 +59,24 @@ async def about():
         "telegram_bot": "@MaldivesWeatherAgentbot",
         "purpose": "Weather alert information from MMS"
     }
+
+
+@app.get("/weather-test")
+async def weather_test():
+    try:
+        alerts = await get_weather_alerts()
+
+        return {
+            "source": "Maldives Meteorological Service",
+            "alert_count": len(alerts),
+            "alerts": alerts
+        }
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not retrieve MMS alerts: {type(error).__name__}"
+        )
 
 
 @app.post("/telegram/webhook")
