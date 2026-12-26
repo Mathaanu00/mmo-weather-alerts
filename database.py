@@ -14,6 +14,7 @@ from sqlalchemy import (
     DateTime,
     Integer,
     ForeignKey,
+    text,
 )
 
 from sqlalchemy.sql import func
@@ -31,6 +32,7 @@ if not DATABASE_URL:
 
 # Render PostgreSQL connection
 if DATABASE_URL.startswith("postgres://"):
+
     DATABASE_URL = DATABASE_URL.replace(
         "postgres://",
         "postgresql+asyncpg://",
@@ -38,6 +40,7 @@ if DATABASE_URL.startswith("postgres://"):
     )
 
 elif DATABASE_URL.startswith("postgresql://"):
+
     DATABASE_URL = DATABASE_URL.replace(
         "postgresql://",
         "postgresql+asyncpg://",
@@ -159,13 +162,30 @@ class AlertDelivery(Base):
 
 
 # ==================================
-# INITIALIZE DATABASE
+# DATABASE INITIALIZATION
 # ==================================
 
 async def initialize_database():
 
     async with engine.begin() as connection:
 
+        # Create tables if they do not exist
         await connection.run_sync(
             Base.metadata.create_all
+        )
+
+        # Safely add Telegram message ID column
+        await connection.execute(
+            text("""
+                ALTER TABLE alert_deliveries
+                ADD COLUMN IF NOT EXISTS telegram_message_id INTEGER
+            """)
+        )
+
+        # Safely add delivery attempt timestamp
+        await connection.execute(
+            text("""
+                ALTER TABLE alert_deliveries
+                ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMP WITH TIME ZONE
+            """)
         )
