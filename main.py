@@ -7,8 +7,8 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, Request, HTTPException, Header
 from aiogram import Bot
 from aiogram.types import Update
-from sqlalchemy import select, func
 
+from sqlalchemy import select, func
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from bot import dp
@@ -23,41 +23,51 @@ from database import (
 )
 
 
-# Logging
+# ==================================
+# LOGGING
+# ==================================
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("MMO")
 
 
-# Environment variables
+# ==================================
+# ENVIRONMENT VARIABLES
+# ==================================
+
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET")
 
-# Public Telegram channel
 CHANNEL_ID = "@maldivesweatheragent"
 
 bot = Bot(token=TOKEN) if TOKEN else None
 
 
-# FastAPI application
+# ==================================
+# FASTAPI APPLICATION
+# ==================================
+
 app = FastAPI(
     title="Maldives Meteorological Organization",
-    version="1.4.0"
+    version="1.5.0"
 )
 
 
-# Create a readable MMS alert message
+# ==================================
+# ALERT MESSAGE FORMAT
+# ==================================
+
 def format_alert(alert):
+
     title = alert.get("title") or "MMS Weather Alert"
     summary = alert.get("summary") or "Please check the official MMS alert."
     published = alert.get("published") or "Not provided"
-    link = alert.get("link") or ""
-
-    summary = summary[:2500]
+    link = alert.get("link") or "Not available"
 
     message = (
         "⚠️ MMS WEATHER ALERT\n\n"
         f"{title}\n\n"
-        f"{summary}\n\n"
+        f"{summary[:2500]}\n\n"
         f"Published: {published}\n"
         f"Official MMS alert: {link}\n\n"
         "Source: Maldives Meteorological Service\n"
@@ -68,15 +78,18 @@ def format_alert(alert):
     return message[:4000]
 
 
-# Monitor official MMS alerts
+# ==================================
+# MMS WEATHER MONITORING
+# ==================================
+
 async def monitor_alerts():
 
     while True:
 
         try:
+
             alerts = await get_weather_alerts()
 
-            # Remove duplicate IDs from the feed
             alert_rows = {
                 alert["id"]: {
                     "id": alert["id"],
@@ -132,17 +145,21 @@ async def monitor_alerts():
                     await session.commit()
 
                     logger.info(
-                        "MMS check complete. New alerts: %s",
+                        "MMS monitoring complete. New alerts: %s",
                         len(new_ids)
                     )
 
         except Exception:
+
             logger.exception("MMS monitoring error")
 
         await asyncio.sleep(300)
 
 
-# Deliver queued alerts to Telegram
+# ==================================
+# TELEGRAM DELIVERY WORKER
+# ==================================
+
 async def deliver_alerts():
 
     while True:
@@ -157,7 +174,9 @@ async def deliver_alerts():
                         WeatherAlert,
                         AlertDelivery.alert_id == WeatherAlert.id
                     )
-                    .where(AlertDelivery.status == "pending")
+                    .where(
+                        AlertDelivery.status == "pending"
+                    )
                     .order_by(AlertDelivery.created_at)
                     .with_for_update(
                         of=AlertDelivery,
@@ -169,12 +188,12 @@ async def deliver_alerts():
                 item = result.first()
 
                 if item is None:
+
                     await asyncio.sleep(10)
                     continue
 
                 delivery, alert = item
 
-                # Mark as sending before contacting Telegram
                 delivery.status = "sending"
                 delivery.attempts += 1
 
@@ -187,65 +206,73 @@ async def deliver_alerts():
                     "link": alert.link
                 }
 
-                try:
+                alert_id = delivery.alert_id
 
-                    await bot.send_message(
-                        chat_id=CHANNEL_ID,
-                        text=format_alert(alert_data),
-                        disable_web_page_preview=True
+            try:
+
+                await bot.send_message(
+                    chat_id=CHANNEL_ID,
+                    text=format_alert(alert_data),
+                    disable_web_page_preview=True
+                )
+
+            except Exception as error:
+
+                async with SessionLocal() as update_session:
+
+                    record = await update_session.get(
+                        AlertDelivery,
+                        alert_id
                     )
 
-                except Exception as error:
+                    if record:
 
-                    async with SessionLocal() as update_session:
-
-                        record = await update_session.get(
-                            AlertDelivery,
-                            delivery.alert_id
+                        record.status = "failed"
+                        record.last_error = (
+                            f"{type(error).__name__}: "
+                            f"{str(error)[:900]}"
                         )
 
-                        if record:
-                            record.status = "failed"
-                            record.last_error = (
-                                f"{type(error).__name__}: "
-                                f"{str(error)[:900]}"
-                            )
+                        await update_session.commit()
 
-                            await update_session.commit()
+                logger.exception(
+                    "Telegram delivery failed: %s",
+                    alert_id
+                )
 
-                    logger.exception(
-                        "Telegram delivery failed for %s",
-                        delivery.alert_id
+            else:
+
+                async with SessionLocal() as update_session:
+
+                    record = await update_session.get(
+                        AlertDelivery,
+                        alert_id
                     )
 
-                else:
+                    if record:
 
-                    async with SessionLocal() as update_session:
+                        record.status = "sent"
+                        record.sent_at = datetime.now(timezone.utc)
+                        record.last_error = None
 
-                        record = await update_session.get(
-                            AlertDelivery,
-                            delivery.alert_id
-                        )
+                        await update_session.commit()
 
-                        if record:
-                            record.status = "sent"
-                            record.sent_at = datetime.now(timezone.utc)
-                            record.last_error = None
-
-                            await update_session.commit()
-
-                    logger.info(
-                        "MMS alert successfully published: %s",
-                        delivery.alert_id
-                    )
+                logger.info(
+                    "Telegram alert published: %s",
+                    alert_id
+                )
 
         except Exception:
-            logger.exception("Telegram delivery worker error")
+
+            logger.exception("Delivery worker error")
 
         await asyncio.sleep(2)
 
 
-# Application startup
+# ==================================
+# STARTUP
+# ==================================
+
 @app.on_event("startup")
 async def startup():
 
@@ -275,22 +302,30 @@ async def startup():
         deliver_alerts()
     )
 
-    logger.info("MMO started. Telegram publishing is enabled.")
+    logger.info("MMO started. Telegram publishing enabled.")
 
 
-# Application shutdown
+# ==================================
+# SHUTDOWN
+# ==================================
+
 @app.on_event("shutdown")
 async def shutdown():
 
-    for task_name in ("monitor_task", "delivery_task"):
+    for task_name in (
+        "monitor_task",
+        "delivery_task"
+    ):
 
         task = getattr(app.state, task_name, None)
 
         if task:
+
             task.cancel()
 
             try:
                 await task
+
             except asyncio.CancelledError:
                 pass
 
@@ -300,7 +335,10 @@ async def shutdown():
     await engine.dispose()
 
 
-# Home
+# ==================================
+# HOME
+# ==================================
+
 @app.get("/")
 async def home():
 
@@ -311,14 +349,22 @@ async def home():
     }
 
 
-# Health check
+# ==================================
+# HEALTH CHECK
+# ==================================
+
 @app.get("/health")
 async def health():
 
-    return {"status": "healthy"}
+    return {
+        "status": "healthy"
+    }
 
 
-# About
+# ==================================
+# ABOUT
+# ==================================
+
 @app.get("/about")
 async def about():
 
@@ -329,7 +375,10 @@ async def about():
     }
 
 
-# MMS feed test
+# ==================================
+# WEATHER TEST
+# ==================================
+
 @app.get("/weather-test")
 async def weather_test():
 
@@ -345,85 +394,181 @@ async def weather_test():
 
     except Exception as error:
 
-        logger.exception("MMS feed test failed")
+        logger.exception("Weather test failed")
 
         raise HTTPException(
             status_code=502,
-            detail=f"Could not retrieve MMS alerts: {type(error).__name__}"
+            detail=f"Weather feed error: {type(error).__name__}"
         )
 
 
-# Database test
+# ==================================
+# DATABASE TEST
+# ==================================
+
 @app.get("/database-test")
 async def database_test():
 
-    async with SessionLocal() as session:
+    try:
 
-        result = await session.execute(
-            select(func.count()).select_from(WeatherAlert)
-        )
+        async with SessionLocal() as session:
+
+            result = await session.execute(
+                select(func.count()).select_from(WeatherAlert)
+            )
+
+            total = result.scalar_one()
 
         return {
             "database": "connected",
             "status": "healthy",
-            "stored_alerts": result.scalar_one()
+            "stored_alerts": total
         }
 
+    except Exception:
 
-# Alert preview
+        logger.exception("Database test failed")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Database connection failed"
+        )
+
+
+# ==================================
+# ALERT PREVIEW
+# ==================================
+
 @app.get("/alert-preview")
 async def alert_preview():
 
-    alerts = await get_weather_alerts()
+    try:
 
-    async with SessionLocal() as session:
+        alerts = await get_weather_alerts()
 
-        result = await session.execute(
-            select(WeatherAlert.id)
+        async with SessionLocal() as session:
+
+            result = await session.execute(
+                select(WeatherAlert.id)
+            )
+
+            known_ids = set(result.scalars().all())
+
+        new_alerts = [
+            alert
+            for alert in alerts
+            if alert.get("id")
+            and alert["id"] not in known_ids
+        ]
+
+        return {
+            "mode": "preview_only",
+            "new_alert_count": len(new_alerts),
+            "new_alerts": new_alerts
+        }
+
+    except Exception:
+
+        logger.exception("Alert preview failed")
+
+        raise HTTPException(
+            status_code=502,
+            detail="Could not preview MMS alerts"
         )
 
-        known_ids = set(result.scalars().all())
 
-    new_alerts = [
-        alert for alert in alerts
-        if alert.get("id") and alert["id"] not in known_ids
-    ]
+# ==================================
+# DELIVERY TEST
+# ==================================
 
-    return {
-        "new_alert_count": len(new_alerts),
-        "new_alerts": new_alerts
-    }
-
-
-# Delivery tracking test
 @app.get("/delivery-test")
 async def delivery_test():
 
-    async with SessionLocal() as session:
+    try:
 
-        result = await session.execute(
-            select(
-                AlertDelivery.status,
-                func.count()
-            ).group_by(AlertDelivery.status)
-        )
+        async with SessionLocal() as session:
 
-        counts = {
-            status: count
-            for status, count in result.all()
+            result = await session.execute(
+                select(
+                    AlertDelivery.status,
+                    func.count()
+                ).group_by(AlertDelivery.status)
+            )
+
+            counts = {
+                status: count
+                for status, count in result.all()
+            }
+
+        return {
+            "delivery_tracking": "connected",
+            "pending": counts.get("pending", 0),
+            "sending": counts.get("sending", 0),
+            "sent": counts.get("sent", 0),
+            "failed": counts.get("failed", 0),
+            "publishing_enabled": True
         }
 
-    return {
-        "delivery_tracking": "connected",
-        "pending": counts.get("pending", 0),
-        "sending": counts.get("sending", 0),
-        "sent": counts.get("sent", 0),
-        "failed": counts.get("failed", 0),
-        "publishing_enabled": True
-    }
+    except Exception:
+
+        logger.exception("Delivery tracking failed")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Delivery tracking database error"
+        )
 
 
-# Telegram webhook
+# ==================================
+# ONE-TIME TELEGRAM TEST
+# ==================================
+
+@app.post("/telegram-test")
+async def telegram_test(
+    x_mmo_test_secret: str = Header(None)
+):
+
+    if not SECRET or x_mmo_test_secret != SECRET:
+
+        raise HTTPException(status_code=403)
+
+    if not bot:
+
+        raise HTTPException(status_code=503)
+
+    try:
+
+        sent = await bot.send_message(
+            chat_id=CHANNEL_ID,
+            text=(
+                "🧪 MMO SYSTEM TEST\n\n"
+                "This is a test message.\n\n"
+                "NOT AN OFFICIAL WEATHER WARNING.\n\n"
+                "Telegram channel delivery is working.\n\n"
+                "Source: MMO – Maldives Meteorological Organization"
+            )
+        )
+
+        return {
+            "status": "test_message_sent",
+            "message_id": sent.message_id,
+            "channel": CHANNEL_ID
+        }
+
+    except Exception as error:
+
+        logger.exception("Telegram test failed")
+
+        raise HTTPException(
+            status_code=502,
+            detail=f"Telegram test failed: {type(error).__name__}"
+        )
+
+
+# ==================================
+# TELEGRAM WEBHOOK
+# ==================================
+
 @app.post("/telegram/webhook")
 async def telegram_webhook(
     request: Request,
@@ -434,9 +579,11 @@ async def telegram_webhook(
         not SECRET
         or x_telegram_bot_api_secret_token != SECRET
     ):
+
         raise HTTPException(status_code=403)
 
     if not bot:
+
         raise HTTPException(status_code=503)
 
     data = await request.json()
@@ -448,4 +595,6 @@ async def telegram_webhook(
 
     await dp.feed_update(bot, update)
 
-    return {"ok": True}
+    return {
+        "ok": True
+    }
