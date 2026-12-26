@@ -42,7 +42,6 @@ logger = logging.getLogger("MMO")
 # ==================================
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-
 SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET")
 
 CHANNEL_ID = "@maldivesweatheragent"
@@ -58,7 +57,7 @@ bot = Bot(token=TOKEN) if TOKEN else None
 
 app = FastAPI(
     title="Maldives Meteorological Organization",
-    version="2.0.0"
+    version="2.1.0"
 )
 
 
@@ -282,7 +281,6 @@ async def deliver_alerts():
 
                 continue
 
-            # Send alert to Telegram
             try:
 
                 sent = await bot.send_message(
@@ -356,9 +354,6 @@ async def deliver_alerts():
 
             except TelegramNetworkError as error:
 
-                # Telegram may have received the message.
-                # Do not automatically resend an uncertain delivery.
-
                 await update_delivery(
                     alert_id,
                     "uncertain",
@@ -391,7 +386,6 @@ async def deliver_alerts():
 
                 continue
 
-            # Telegram confirmed successful delivery
             await update_delivery(
                 alert_id,
                 "sent",
@@ -440,12 +434,10 @@ async def startup():
             "RENDER_EXTERNAL_URL is missing"
         )
 
-    # Initialize database and apply migrations
     await initialize_database()
 
-    # Recover unfinished deliveries safely.
-    # Do not resend them automatically because Telegram
-    # may already have received the original message.
+    # Mark interrupted deliveries for manual review.
+    # Do not automatically resend potentially delivered alerts.
 
     async with SessionLocal() as session:
 
@@ -468,13 +460,11 @@ async def startup():
 
         await session.commit()
 
-    # Configure Telegram webhook
     await bot.set_webhook(
         url=f"{base_url}/telegram/webhook",
         secret_token=SECRET
     )
 
-    # Start background tasks
     app.state.monitor_task = asyncio.create_task(
         monitor_alerts()
     )
@@ -796,3 +786,151 @@ async def telegram_webhook(
     return {
         "ok": True
     }
+
+
+# ==================================
+# PUBLIC WEATHER ALERT HISTORY
+# ==================================
+
+@app.get("/alerts")
+async def public_alert_history(
+    limit: int = 20,
+    offset: int = 0
+):
+
+    if limit < 1 or limit > 100:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Limit must be between 1 and 100"
+        )
+
+    if offset < 0:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Offset cannot be negative"
+        )
+
+    try:
+
+        async with SessionLocal() as session:
+
+            count_result = await session.execute(
+                select(func.count()).select_from(WeatherAlert)
+            )
+
+            total = count_result.scalar_one()
+
+            result = await session.execute(
+
+                select(WeatherAlert)
+
+                .order_by(
+                    WeatherAlert.created_at.desc()
+                )
+
+                .limit(limit)
+
+                .offset(offset)
+            )
+
+            alerts = result.scalars().all()
+
+        return {
+            "project": "MMO",
+            "source": "Maldives Meteorological Service",
+            "total_alerts": total,
+            "limit": limit,
+            "offset": offset,
+            "alerts": [
+                {
+                    "id": alert.id,
+                    "title": alert.title,
+                    "summary": alert.summary,
+                    "official_link": alert.link,
+                    "published": alert.published,
+                    "stored_at": (
+                        alert.created_at.isoformat()
+                        if alert.created_at
+                        else None
+                    )
+                }
+                for alert in alerts
+            ]
+        }
+
+    except Exception:
+
+        logger.exception(
+            "Public alert history failed"
+        )
+
+        raise HTTPException(
+            status_code=503,
+            detail="Could not retrieve weather alert history"
+        )
+
+
+# ==================================
+# SINGLE PUBLIC WEATHER ALERT
+# ==================================
+
+@app.get("/alerts/{alert_id}")
+async def public_alert_detail(
+    alert_id: str
+):
+
+    try:
+
+        async with SessionLocal() as session:
+
+            result = await session.execute(
+
+                select(WeatherAlert)
+
+                .where(
+                    WeatherAlert.id == alert_id
+                )
+            )
+
+            alert = result.scalar_one_or_none()
+
+        if alert is None:
+
+            raise HTTPException(
+                status_code=404,
+                detail="Weather alert not found"
+            )
+
+        return {
+            "project": "MMO",
+            "source": "Maldives Meteorological Service",
+            "alert": {
+                "id": alert.id,
+                "title": alert.title,
+                "summary": alert.summary,
+                "official_link": alert.link,
+                "published": alert.published,
+                "stored_at": (
+                    alert.created_at.isoformat()
+                    if alert.created_at
+                    else None
+                )
+            }
+        }
+
+    except HTTPException:
+
+        raise
+
+    except Exception:
+
+        logger.exception(
+            "Public alert detail failed"
+        )
+
+        raise HTTPException(
+            status_code=503,
+            detail="Could not retrieve weather alert"
+        )
