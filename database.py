@@ -4,7 +4,9 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
     async_sessionmaker,
 )
+
 from sqlalchemy.orm import DeclarativeBase
+
 from sqlalchemy import (
     Column,
     String,
@@ -13,8 +15,13 @@ from sqlalchemy import (
     Integer,
     ForeignKey,
 )
+
 from sqlalchemy.sql import func
 
+
+# ==================================
+# DATABASE CONNECTION
+# ==================================
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
@@ -29,6 +36,7 @@ if DATABASE_URL.startswith("postgres://"):
         "postgresql+asyncpg://",
         1
     )
+
 elif DATABASE_URL.startswith("postgresql://"):
     DATABASE_URL = DATABASE_URL.replace(
         "postgresql://",
@@ -42,25 +50,53 @@ engine = create_async_engine(
     pool_pre_ping=True
 )
 
+
 SessionLocal = async_sessionmaker(
     engine,
     expire_on_commit=False
 )
 
 
+# ==================================
+# DATABASE BASE
+# ==================================
+
 class Base(DeclarativeBase):
     pass
 
 
-# Weather alerts
+# ==================================
+# WEATHER ALERTS
+# ==================================
+
 class WeatherAlert(Base):
+
     __tablename__ = "weather_alerts"
 
-    id = Column(String(500), primary_key=True)
-    title = Column(String(500), nullable=False)
-    summary = Column(Text, nullable=True)
-    link = Column(Text, nullable=True)
-    published = Column(String(100), nullable=True)
+    id = Column(
+        String(500),
+        primary_key=True
+    )
+
+    title = Column(
+        String(500),
+        nullable=False
+    )
+
+    summary = Column(
+        Text,
+        nullable=True
+    )
+
+    link = Column(
+        Text,
+        nullable=True
+    )
+
+    published = Column(
+        String(100),
+        nullable=True
+    )
 
     created_at = Column(
         DateTime(timezone=True),
@@ -68,8 +104,12 @@ class WeatherAlert(Base):
     )
 
 
-# Telegram delivery tracking
+# ==================================
+# TELEGRAM DELIVERY TRACKING
+# ==================================
+
 class AlertDelivery(Base):
+
     __tablename__ = "alert_deliveries"
 
     alert_id = Column(
@@ -92,7 +132,15 @@ class AlertDelivery(Base):
         server_default="0"
     )
 
-    last_error = Column(Text, nullable=True)
+    last_error = Column(
+        Text,
+        nullable=True
+    )
+
+    telegram_message_id = Column(
+        Integer,
+        nullable=True
+    )
 
     created_at = Column(
         DateTime(timezone=True),
@@ -104,8 +152,20 @@ class AlertDelivery(Base):
         nullable=True
     )
 
+    last_attempt_at = Column(
+        DateTime(timezone=True),
+        nullable=True
+    )
 
-# Database initialization
+
+# ==================================
+# INITIALIZE DATABASE
+# ==================================
+
 async def initialize_database():
+
     async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
+
+        await connection.run_sync(
+            Base.metadata.create_all
+        )
