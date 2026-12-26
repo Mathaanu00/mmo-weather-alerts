@@ -4,7 +4,7 @@ import logging
 from fastapi import FastAPI, Request, HTTPException, Header
 from aiogram import Bot
 from aiogram.types import Update
-from sqlalchemy import select
+from sqlalchemy import select, func
 from bot import dp
 from weather import get_weather_alerts
 from database import (
@@ -25,7 +25,7 @@ app = FastAPI(
     title="Maldives Meteorological Organization",
     version="1.0.0"
 )
-# Five-minute MMS alert monitoring
+# Five-minute MMS monitoring
 async def monitor_alerts():
     while True:
         try:
@@ -35,10 +35,9 @@ async def monitor_alerts():
                     select(WeatherAlert.id)
                 )
                 known_ids = set(result.scalars().all())
-                # First run: save existing alerts as history
-                first_run = len(known_ids) == 0
                 new_alerts = [
-                    alert for alert in alerts
+                    alert
+                    for alert in alerts
                     if alert["id"]
                     and alert["id"] not in known_ids
                 ]
@@ -53,30 +52,21 @@ async def monitor_alerts():
                         )
                     )
                 await session.commit()
-                if first_run:
+                if new_alerts:
                     logger.info(
-                        "MMO database initialized. "
-                        "Existing alerts saved: %s",
+                        "New MMS alerts saved: %s",
                         len(new_alerts)
                     )
                 else:
-                    for alert in new_alerts:
-                        logger.info(
-                            "NEW MMS ALERT SAVED: %s | %s",
-                            alert["title"],
-                            alert["link"]
-                        )
-                    if not new_alerts:
-                        logger.info(
-                            "MMS check complete. No new alerts."
-                        )
+                    logger.info(
+                        "MMS check complete. No new alerts."
+                    )
         except Exception:
             logger.exception(
                 "MMO alert monitoring error"
             )
-        # Wait 5 minutes before checking again
         await asyncio.sleep(300)
-# Startup
+# Application startup
 @app.on_event("startup")
 async def startup():
     if not bot:
@@ -92,19 +82,18 @@ async def startup():
         raise RuntimeError(
             "RENDER_EXTERNAL_URL is missing"
         )
-    # Create database tables
     await initialize_database()
-    # Configure Telegram webhook
     await bot.set_webhook(
         url=f"{base_url}/telegram/webhook",
         secret_token=SECRET
     )
-    # Start monitoring
     app.state.monitor_task = asyncio.create_task(
         monitor_alerts()
     )
-    logger.info("MMO application started successfully.")
-# Shutdown
+    logger.info(
+        "MMO application started successfully."
+    )
+# Application shutdown
 @app.on_event("shutdown")
 async def shutdown():
     task = getattr(
@@ -121,7 +110,7 @@ async def shutdown():
     if bot:
         await bot.session.close()
     await engine.dispose()
-# Home page
+# Home
 @app.get("/")
 async def home():
     return {
@@ -135,7 +124,7 @@ async def health():
     return {
         "status": "healthy"
     }
-# About MMO
+# About
 @app.get("/about")
 async def about():
     return {
@@ -145,7 +134,7 @@ async def about():
         "telegram_bot": "@MaldivesWeatherAgentbot",
         "purpose": "Weather alert information from MMS"
     }
-# Test MMS weather feed
+# MMS feed test
 @app.get("/weather-test")
 async def weather_test():
     try:
@@ -160,6 +149,33 @@ async def weather_test():
             status_code=502,
             detail=(
                 "Could not retrieve MMS alerts: "
+                f"{type(error).__name__}"
+            )
+        )
+# PostgreSQL database test
+@app.get("/database-test")
+async def database_test():
+    try:
+        async with SessionLocal() as session:
+            result = await session.execute(
+                select(func.count()).select_from(
+                    WeatherAlert
+                )
+            )
+            total_alerts = result.scalar_one()
+        return {
+            "database": "connected",
+            "status": "healthy",
+            "stored_alerts": total_alerts
+        }
+    except Exception as error:
+        logger.exception(
+            "Database test failed"
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Database connection failed: "
                 f"{type(error).__name__}"
             )
         )
