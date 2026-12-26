@@ -14,6 +14,7 @@ from database import (
     engine,
     SessionLocal,
     WeatherAlert,
+    AlertDelivery,
     initialize_database
 )
 
@@ -30,18 +31,20 @@ bot = Bot(token=TOKEN) if TOKEN else None
 # FastAPI application
 app = FastAPI(
     title="Maldives Meteorological Organization",
-    version="1.2.0"
+    version="1.3.0"
 )
 
 
-# Five-minute MMS monitoring with atomic duplicate protection
+# Monitor MMS and create delivery records
+# NO TELEGRAM PUBLISHING
 async def monitor_alerts():
     while True:
         try:
             alerts = await get_weather_alerts()
 
-            alert_rows = [
-                {
+            # Remove duplicate IDs from the feed
+            alert_rows = {
+                alert["id"]: {
                     "id": alert["id"],
                     "title": alert["title"],
                     "summary": alert["summary"],
@@ -50,33 +53,60 @@ async def monitor_alerts():
                 }
                 for alert in alerts
                 if alert.get("id")
-            ]
+            }
 
             async with SessionLocal() as session:
                 if alert_rows:
                     statement = (
                         pg_insert(WeatherAlert)
-                        .values(alert_rows)
+                        .values(list(alert_rows.values()))
                         .on_conflict_do_nothing(
                             index_elements=[WeatherAlert.id]
                         )
+                        .returning(WeatherAlert.id)
                     )
 
                     result = await session.execute(statement)
-                    await session.commit()
 
-                    inserted_count = result.rowcount
+                    newly_saved_ids = result.scalars().all()
+
+                    # Queue only genuinely new alerts
+                    if newly_saved_ids:
+                        delivery_rows = [
+                            {
+                                "alert_id": alert_id,
+                                "status": "pending",
+                                "attempts": 0
+                            }
+                            for alert_id in newly_saved_ids
+                        ]
+
+                        delivery_statement = (
+                            pg_insert(AlertDelivery)
+                            .values(delivery_rows)
+                            .on_conflict_do_nothing(
+                                index_elements=[
+                                    AlertDelivery.alert_id
+                                ]
+                            )
+                        )
+
+                        await session.execute(delivery_statement)
+
+                    await session.commit()
 
                     logger.info(
                         "MMS monitoring complete. "
-                        "New alerts saved: %s",
-                        inserted_count
+                        "New alerts: %s. Delivery records queued: %s",
+                        len(newly_saved_ids),
+                        len(newly_saved_ids)
                     )
+
                 else:
-                    logger.info("No alerts received from MMS feed.")
+                    logger.info("No alerts received from MMS.")
 
         except Exception:
-            logger.exception("MMO alert monitoring error")
+            logger.exception("MMO monitoring error")
 
         await asyncio.sleep(300)
 
@@ -201,7 +231,7 @@ async def database_test():
         )
 
 
-# Safe alert preview - NO SAVING OR TELEGRAM PUBLISHING
+# Safe alert preview
 @app.get("/alert-preview")
 async def alert_preview():
     try:
@@ -234,6 +264,40 @@ async def alert_preview():
         raise HTTPException(
             status_code=502,
             detail="Could not preview MMS alerts"
+        )
+
+
+# Delivery records test
+@app.get("/delivery-test")
+async def delivery_test():
+    try:
+        async with SessionLocal() as session:
+            result = await session.execute(
+                select(
+                    AlertDelivery.status,
+                    func.count()
+                ).group_by(AlertDelivery.status)
+            )
+
+            counts = {
+                status: count
+                for status, count in result.all()
+            }
+
+        return {
+            "delivery_tracking": "connected",
+            "pending": counts.get("pending", 0),
+            "sent": counts.get("sent", 0),
+            "failed": counts.get("failed", 0),
+            "publishing_enabled": False
+        }
+
+    except Exception:
+        logger.exception("Delivery tracking test failed")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Delivery tracking database test failed"
         )
 
 
