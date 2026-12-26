@@ -7,8 +7,13 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, Request, HTTPException, Header
 from aiogram import Bot
 from aiogram.types import Update
+from aiogram.exceptions import (
+    TelegramRetryAfter,
+    TelegramServerError,
+    TelegramNetworkError,
+)
 
-from sqlalchemy import select, func
+from sqlalchemy import select, func, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from bot import dp
@@ -28,17 +33,21 @@ from database import (
 # ==================================
 
 logging.basicConfig(level=logging.INFO)
+
 logger = logging.getLogger("MMO")
 
 
 # ==================================
-# ENVIRONMENT VARIABLES
+# CONFIGURATION
 # ==================================
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+
 SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET")
 
 CHANNEL_ID = "@maldivesweatheragent"
+
+MAX_ATTEMPTS = 5
 
 bot = Bot(token=TOKEN) if TOKEN else None
 
@@ -49,7 +58,7 @@ bot = Bot(token=TOKEN) if TOKEN else None
 
 app = FastAPI(
     title="Maldives Meteorological Organization",
-    version="1.5.0"
+    version="2.0.0"
 )
 
 
@@ -60,8 +69,14 @@ app = FastAPI(
 def format_alert(alert):
 
     title = alert.get("title") or "MMS Weather Alert"
-    summary = alert.get("summary") or "Please check the official MMS alert."
+
+    summary = (
+        alert.get("summary")
+        or "Please check the official MMS alert."
+    )
+
     published = alert.get("published") or "Not provided"
+
     link = alert.get("link") or "Not available"
 
     message = (
@@ -79,7 +94,7 @@ def format_alert(alert):
 
 
 # ==================================
-# MMS WEATHER MONITORING
+# MMS WEATHER MONITOR
 # ==================================
 
 async def monitor_alerts():
@@ -157,6 +172,39 @@ async def monitor_alerts():
 
 
 # ==================================
+# UPDATE DELIVERY RECORD
+# ==================================
+
+async def update_delivery(
+    alert_id,
+    status,
+    error=None,
+    message_id=None
+):
+
+    async with SessionLocal() as session:
+
+        record = await session.get(
+            AlertDelivery,
+            alert_id
+        )
+
+        if record:
+
+            record.status = status
+
+            record.last_error = error
+
+            if message_id is not None:
+
+                record.telegram_message_id = message_id
+
+                record.sent_at = datetime.now(timezone.utc)
+
+            await session.commit()
+
+
+# ==================================
 # TELEGRAM DELIVERY WORKER
 # ==================================
 
@@ -169,19 +217,31 @@ async def deliver_alerts():
             async with SessionLocal() as session:
 
                 result = await session.execute(
-                    select(AlertDelivery, WeatherAlert)
+
+                    select(
+                        AlertDelivery,
+                        WeatherAlert
+                    )
+
                     .join(
                         WeatherAlert,
                         AlertDelivery.alert_id == WeatherAlert.id
                     )
+
                     .where(
-                        AlertDelivery.status == "pending"
+                        AlertDelivery.status == "pending",
+                        AlertDelivery.attempts < MAX_ATTEMPTS
                     )
-                    .order_by(AlertDelivery.created_at)
+
+                    .order_by(
+                        AlertDelivery.created_at
+                    )
+
                     .with_for_update(
                         of=AlertDelivery,
                         skip_locked=True
                     )
+
                     .limit(1)
                 )
 
@@ -189,84 +249,168 @@ async def deliver_alerts():
 
                 if item is None:
 
-                    await asyncio.sleep(10)
-                    continue
+                    alert_id = None
 
-                delivery, alert = item
+                else:
 
-                delivery.status = "sending"
-                delivery.attempts += 1
+                    delivery, alert = item
 
-                await session.commit()
+                    delivery.status = "sending"
 
-                alert_data = {
-                    "title": alert.title,
-                    "summary": alert.summary,
-                    "published": alert.published,
-                    "link": alert.link
-                }
+                    delivery.attempts += 1
 
-                alert_id = delivery.alert_id
+                    delivery.last_attempt_at = (
+                        datetime.now(timezone.utc)
+                    )
 
+                    alert_data = {
+                        "title": alert.title,
+                        "summary": alert.summary,
+                        "published": alert.published,
+                        "link": alert.link
+                    }
+
+                    alert_id = delivery.alert_id
+
+                    attempts = delivery.attempts
+
+                    await session.commit()
+
+            if alert_id is None:
+
+                await asyncio.sleep(5)
+
+                continue
+
+            # Send alert to Telegram
             try:
 
-                await bot.send_message(
+                sent = await bot.send_message(
                     chat_id=CHANNEL_ID,
                     text=format_alert(alert_data),
                     disable_web_page_preview=True
                 )
 
-            except Exception as error:
+            except TelegramRetryAfter as error:
 
-                async with SessionLocal() as update_session:
+                delay = min(
+                    max(int(error.retry_after) + 1, 1),
+                    3600
+                )
 
-                    record = await update_session.get(
-                        AlertDelivery,
-                        alert_id
+                if attempts < MAX_ATTEMPTS:
+
+                    await update_delivery(
+                        alert_id,
+                        "pending",
+                        f"Telegram rate limit. Retry after {delay} seconds."
                     )
 
-                    if record:
+                    logger.warning(
+                        "Telegram rate limit. Retrying %s after %s seconds.",
+                        alert_id,
+                        delay
+                    )
 
-                        record.status = "failed"
-                        record.last_error = (
-                            f"{type(error).__name__}: "
-                            f"{str(error)[:900]}"
-                        )
+                    await asyncio.sleep(delay)
 
-                        await update_session.commit()
+                else:
+
+                    await update_delivery(
+                        alert_id,
+                        "failed",
+                        "Maximum delivery attempts reached after rate limits."
+                    )
+
+                continue
+
+            except TelegramServerError as error:
+
+                if attempts < MAX_ATTEMPTS:
+
+                    delay = min(2 ** attempts, 300)
+
+                    await update_delivery(
+                        alert_id,
+                        "pending",
+                        f"Temporary Telegram server error: {str(error)[:700]}"
+                    )
+
+                    logger.warning(
+                        "Telegram server error. Retrying %s after %s seconds.",
+                        alert_id,
+                        delay
+                    )
+
+                    await asyncio.sleep(delay)
+
+                else:
+
+                    await update_delivery(
+                        alert_id,
+                        "failed",
+                        f"Maximum attempts reached: {str(error)[:700]}"
+                    )
+
+                continue
+
+            except TelegramNetworkError as error:
+
+                # Telegram may have received the message.
+                # Do not automatically resend an uncertain delivery.
+
+                await update_delivery(
+                    alert_id,
+                    "uncertain",
+                    (
+                        "Telegram network error. Delivery outcome "
+                        "could not be confirmed. Manual review required. "
+                        f"{str(error)[:600]}"
+                    )
+                )
+
+                logger.exception(
+                    "Telegram delivery outcome uncertain: %s",
+                    alert_id
+                )
+
+                continue
+
+            except Exception as error:
+
+                await update_delivery(
+                    alert_id,
+                    "failed",
+                    f"{type(error).__name__}: {str(error)[:700]}"
+                )
 
                 logger.exception(
                     "Telegram delivery failed: %s",
                     alert_id
                 )
 
-            else:
+                continue
 
-                async with SessionLocal() as update_session:
+            # Telegram confirmed successful delivery
+            await update_delivery(
+                alert_id,
+                "sent",
+                error=None,
+                message_id=sent.message_id
+            )
 
-                    record = await update_session.get(
-                        AlertDelivery,
-                        alert_id
-                    )
-
-                    if record:
-
-                        record.status = "sent"
-                        record.sent_at = datetime.now(timezone.utc)
-                        record.last_error = None
-
-                        await update_session.commit()
-
-                logger.info(
-                    "Telegram alert published: %s",
-                    alert_id
-                )
+            logger.info(
+                "Telegram alert published successfully. "
+                "Alert: %s | Message ID: %s",
+                alert_id,
+                sent.message_id
+            )
 
         except Exception:
 
             logger.exception("Delivery worker error")
 
-        await asyncio.sleep(2)
+            await asyncio.sleep(5)
 
 
 # ==================================
@@ -277,23 +421,60 @@ async def deliver_alerts():
 async def startup():
 
     if not bot:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN is missing")
+
+        raise RuntimeError(
+            "TELEGRAM_BOT_TOKEN is missing"
+        )
 
     if not SECRET:
-        raise RuntimeError("TELEGRAM_WEBHOOK_SECRET is missing")
+
+        raise RuntimeError(
+            "TELEGRAM_WEBHOOK_SECRET is missing"
+        )
 
     base_url = os.getenv("RENDER_EXTERNAL_URL")
 
     if not base_url:
-        raise RuntimeError("RENDER_EXTERNAL_URL is missing")
 
+        raise RuntimeError(
+            "RENDER_EXTERNAL_URL is missing"
+        )
+
+    # Initialize database and apply migrations
     await initialize_database()
 
+    # Recover unfinished deliveries safely.
+    # Do not resend them automatically because Telegram
+    # may already have received the original message.
+
+    async with SessionLocal() as session:
+
+        await session.execute(
+
+            update(AlertDelivery)
+
+            .where(
+                AlertDelivery.status == "sending"
+            )
+
+            .values(
+                status="uncertain",
+                last_error=(
+                    "Server restarted while delivery was in progress. "
+                    "Telegram delivery outcome requires manual review."
+                )
+            )
+        )
+
+        await session.commit()
+
+    # Configure Telegram webhook
     await bot.set_webhook(
         url=f"{base_url}/telegram/webhook",
         secret_token=SECRET
     )
 
+    # Start background tasks
     app.state.monitor_task = asyncio.create_task(
         monitor_alerts()
     )
@@ -302,7 +483,9 @@ async def startup():
         deliver_alerts()
     )
 
-    logger.info("MMO started. Telegram publishing enabled.")
+    logger.info(
+        "MMO started. Telegram publishing enabled."
+    )
 
 
 # ==================================
@@ -317,19 +500,26 @@ async def shutdown():
         "delivery_task"
     ):
 
-        task = getattr(app.state, task_name, None)
+        task = getattr(
+            app.state,
+            task_name,
+            None
+        )
 
         if task:
 
             task.cancel()
 
             try:
+
                 await task
 
             except asyncio.CancelledError:
+
                 pass
 
     if bot:
+
         await bot.session.close()
 
     await engine.dispose()
@@ -376,7 +566,7 @@ async def about():
 
 
 # ==================================
-# WEATHER TEST
+# WEATHER FEED TEST
 # ==================================
 
 @app.get("/weather-test")
@@ -478,7 +668,7 @@ async def alert_preview():
 
 
 # ==================================
-# DELIVERY TEST
+# DELIVERY STATUS
 # ==================================
 
 @app.get("/delivery-test")
@@ -492,7 +682,9 @@ async def delivery_test():
                 select(
                     AlertDelivery.status,
                     func.count()
-                ).group_by(AlertDelivery.status)
+                ).group_by(
+                    AlertDelivery.status
+                )
             )
 
             counts = {
@@ -506,6 +698,7 @@ async def delivery_test():
             "sending": counts.get("sending", 0),
             "sent": counts.get("sent", 0),
             "failed": counts.get("failed", 0),
+            "uncertain": counts.get("uncertain", 0),
             "publishing_enabled": True
         }
 
@@ -520,7 +713,7 @@ async def delivery_test():
 
 
 # ==================================
-# ONE-TIME TELEGRAM TEST
+# TELEGRAM TEST
 # ==================================
 
 @app.post("/telegram-test")
@@ -539,7 +732,9 @@ async def telegram_test(
     try:
 
         sent = await bot.send_message(
+
             chat_id=CHANNEL_ID,
+
             text=(
                 "🧪 MMO SYSTEM TEST\n\n"
                 "This is a test message.\n\n"
@@ -588,12 +783,15 @@ async def telegram_webhook(
 
     data = await request.json()
 
-    update = Update.model_validate(
+    update_data = Update.model_validate(
         data,
         context={"bot": bot}
     )
 
-    await dp.feed_update(bot, update)
+    await dp.feed_update(
+        bot,
+        update_data
+    )
 
     return {
         "ok": True
