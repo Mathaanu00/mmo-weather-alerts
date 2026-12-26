@@ -174,7 +174,7 @@ async def initialize_database():
             Base.metadata.create_all
         )
 
-        # Safely add Telegram message ID column
+        # Add Telegram message ID column safely
         await connection.execute(
             text("""
                 ALTER TABLE alert_deliveries
@@ -182,7 +182,7 @@ async def initialize_database():
             """)
         )
 
-        # Safely add delivery attempt timestamp
+        # Add delivery attempt timestamp safely
         await connection.execute(
             text("""
                 ALTER TABLE alert_deliveries
