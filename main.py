@@ -6,6 +6,7 @@ from fastapi import FastAPI, Request, HTTPException, Header
 from aiogram import Bot
 from aiogram.types import Update
 from sqlalchemy import select, func
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from bot import dp
 from weather import get_weather_alerts
@@ -16,54 +17,63 @@ from database import (
     initialize_database
 )
 
+# Logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("MMO")
 
+# Environment variables
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET")
 
 bot = Bot(token=TOKEN) if TOKEN else None
 
+# FastAPI application
 app = FastAPI(
     title="Maldives Meteorological Organization",
-    version="1.1.0"
+    version="1.2.0"
 )
 
 
+# Five-minute MMS monitoring with atomic duplicate protection
 async def monitor_alerts():
     while True:
         try:
             alerts = await get_weather_alerts()
 
+            alert_rows = [
+                {
+                    "id": alert["id"],
+                    "title": alert["title"],
+                    "summary": alert["summary"],
+                    "link": alert["link"],
+                    "published": alert["published"]
+                }
+                for alert in alerts
+                if alert.get("id")
+            ]
+
             async with SessionLocal() as session:
-                result = await session.execute(
-                    select(WeatherAlert.id)
-                )
-                known_ids = set(result.scalars().all())
-
-                new_alerts = [
-                    alert for alert in alerts
-                    if alert["id"]
-                    and alert["id"] not in known_ids
-                ]
-
-                for alert in new_alerts:
-                    session.add(
-                        WeatherAlert(
-                            id=alert["id"],
-                            title=alert["title"],
-                            summary=alert["summary"],
-                            link=alert["link"],
-                            published=alert["published"]
+                if alert_rows:
+                    statement = (
+                        pg_insert(WeatherAlert)
+                        .values(alert_rows)
+                        .on_conflict_do_nothing(
+                            index_elements=[WeatherAlert.id]
                         )
                     )
 
-                await session.commit()
+                    result = await session.execute(statement)
+                    await session.commit()
 
-                logger.info(
-                    "MMS check complete. New alerts saved: %s",
-                    len(new_alerts)
-                )
+                    inserted_count = result.rowcount
+
+                    logger.info(
+                        "MMS monitoring complete. "
+                        "New alerts saved: %s",
+                        inserted_count
+                    )
+                else:
+                    logger.info("No alerts received from MMS feed.")
 
         except Exception:
             logger.exception("MMO alert monitoring error")
@@ -71,6 +81,7 @@ async def monitor_alerts():
         await asyncio.sleep(300)
 
 
+# Application startup
 @app.on_event("startup")
 async def startup():
     if not bot:
@@ -98,12 +109,14 @@ async def startup():
     logger.info("MMO application started successfully.")
 
 
+# Application shutdown
 @app.on_event("shutdown")
 async def shutdown():
     task = getattr(app.state, "monitor_task", None)
 
     if task:
         task.cancel()
+
         try:
             await task
         except asyncio.CancelledError:
@@ -115,6 +128,7 @@ async def shutdown():
     await engine.dispose()
 
 
+# Home
 @app.get("/")
 async def home():
     return {
@@ -124,11 +138,13 @@ async def home():
     }
 
 
+# Health check
 @app.get("/health")
 async def health():
     return {"status": "healthy"}
 
 
+# About
 @app.get("/about")
 async def about():
     return {
@@ -138,6 +154,7 @@ async def about():
     }
 
 
+# MMS feed test
 @app.get("/weather-test")
 async def weather_test():
     try:
@@ -151,12 +168,14 @@ async def weather_test():
 
     except Exception as error:
         logger.exception("MMS feed test failed")
+
         raise HTTPException(
             status_code=502,
             detail=f"Could not retrieve MMS alerts: {type(error).__name__}"
         )
 
 
+# PostgreSQL database test
 @app.get("/database-test")
 async def database_test():
     try:
@@ -164,6 +183,7 @@ async def database_test():
             result = await session.execute(
                 select(func.count()).select_from(WeatherAlert)
             )
+
             total_alerts = result.scalar_one()
 
         return {
@@ -174,12 +194,14 @@ async def database_test():
 
     except Exception as error:
         logger.exception("Database test failed")
+
         raise HTTPException(
             status_code=503,
             detail=f"Database connection failed: {type(error).__name__}"
         )
 
 
+# Safe alert preview - NO SAVING OR TELEGRAM PUBLISHING
 @app.get("/alert-preview")
 async def alert_preview():
     try:
@@ -189,11 +211,13 @@ async def alert_preview():
             result = await session.execute(
                 select(WeatherAlert.id)
             )
+
             known_ids = set(result.scalars().all())
 
         new_alerts = [
-            alert for alert in alerts
-            if alert["id"]
+            alert
+            for alert in alerts
+            if alert.get("id")
             and alert["id"] not in known_ids
         ]
 
@@ -206,12 +230,14 @@ async def alert_preview():
 
     except Exception:
         logger.exception("Alert preview failed")
+
         raise HTTPException(
             status_code=502,
             detail="Could not preview MMS alerts"
         )
 
 
+# Telegram webhook
 @app.post("/telegram/webhook")
 async def telegram_webhook(
     request: Request,
