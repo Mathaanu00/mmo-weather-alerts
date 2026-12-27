@@ -1,8 +1,11 @@
+
 import os
 import asyncio
 import logging
+import calendar
 
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 from fastapi import FastAPI, Request, HTTPException, Header
 from aiogram import Bot
@@ -57,8 +60,57 @@ bot = Bot(token=TOKEN) if TOKEN else None
 
 app = FastAPI(
     title="Maldives Meteorological Organization",
-    version="2.1.0"
+    version="2.2.0"
 )
+
+
+# ==================================
+# SIX-MONTH HISTORY DATE HELPERS
+# ==================================
+
+def get_six_month_cutoff():
+
+    now = datetime.now(timezone.utc)
+
+    month_index = now.year * 12 + now.month - 1 - 6
+
+    year = month_index // 12
+    month = month_index % 12 + 1
+
+    day = min(
+        now.day,
+        calendar.monthrange(year, month)[1]
+    )
+
+    cutoff = now.replace(
+        year=year,
+        month=month,
+        day=day
+    )
+
+    return now, cutoff
+
+
+def parse_alert_date(published):
+
+    if not published:
+        return None
+
+    try:
+
+        alert_date = parsedate_to_datetime(published)
+
+        if alert_date.tzinfo is None:
+
+            alert_date = alert_date.replace(
+                tzinfo=timezone.utc
+            )
+
+        return alert_date.astimezone(timezone.utc)
+
+    except (TypeError, ValueError, OverflowError):
+
+        return None
 
 
 # ==================================
@@ -790,6 +842,7 @@ async def telegram_webhook(
 
 # ==================================
 # PUBLIC WEATHER ALERT HISTORY
+# SIX-MONTH FILTER
 # ==================================
 
 @app.get("/alerts")
@@ -814,32 +867,48 @@ async def public_alert_history(
 
     try:
 
+        now, cutoff = get_six_month_cutoff()
+
         async with SessionLocal() as session:
 
-            count_result = await session.execute(
-                select(func.count()).select_from(WeatherAlert)
+            result = await session.execute(
+                select(WeatherAlert)
             )
 
-            total = count_result.scalar_one()
+            all_alerts = result.scalars().all()
 
-            result = await session.execute(
+        recent_alerts = []
 
-                select(WeatherAlert)
+        for alert in all_alerts:
 
-                .order_by(
-                    WeatherAlert.created_at.desc()
+            published_date = parse_alert_date(
+                alert.published
+            )
+
+            if published_date is None:
+                continue
+
+            if cutoff <= published_date <= now:
+
+                recent_alerts.append(
+                    (published_date, alert)
                 )
 
-                .limit(limit)
+        recent_alerts.sort(
+            key=lambda item: item[0],
+            reverse=True
+        )
 
-                .offset(offset)
-            )
+        total = len(recent_alerts)
 
-            alerts = result.scalars().all()
+        page = recent_alerts[
+            offset:offset + limit
+        ]
 
         return {
             "project": "MMO",
             "source": "Maldives Meteorological Service",
+            "history_period": "Last six months",
             "total_alerts": total,
             "limit": limit,
             "offset": offset,
@@ -856,7 +925,7 @@ async def public_alert_history(
                         else None
                     )
                 }
-                for alert in alerts
+                for published_date, alert in page
             ]
         }
 
