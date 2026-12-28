@@ -39,7 +39,6 @@ from database import (
 # ==================================
 
 logging.basicConfig(level=logging.INFO)
-
 logger = logging.getLogger("MMO")
 
 
@@ -51,7 +50,6 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET")
 
 CHANNEL_ID = "@maldivesweatheragent"
-
 MAX_ATTEMPTS = 5
 
 bot = Bot(token=TOKEN) if TOKEN else None
@@ -63,7 +61,7 @@ bot = Bot(token=TOKEN) if TOKEN else None
 
 app = FastAPI(
     title="Maldives Meteorological Organization",
-    version="2.3.0"
+    version="2.4.0"
 )
 
 
@@ -104,7 +102,6 @@ def parse_alert_date(published):
         alert_date = parsedate_to_datetime(published)
 
         if alert_date.tzinfo is None:
-
             alert_date = alert_date.replace(
                 tzinfo=timezone.utc
             )
@@ -246,13 +243,11 @@ async def update_delivery(
         if record:
 
             record.status = status
-
             record.last_error = error
 
             if message_id is not None:
 
                 record.telegram_message_id = message_id
-
                 record.sent_at = datetime.now(timezone.utc)
 
             await session.commit()
@@ -310,7 +305,6 @@ async def deliver_alerts():
                     delivery, alert = item
 
                     delivery.status = "sending"
-
                     delivery.attempts += 1
 
                     delivery.last_attempt_at = (
@@ -325,7 +319,6 @@ async def deliver_alerts():
                     }
 
                     alert_id = delivery.alert_id
-
                     attempts = delivery.attempts
 
                     await session.commit()
@@ -333,7 +326,6 @@ async def deliver_alerts():
             if alert_id is None:
 
                 await asyncio.sleep(5)
-
                 continue
 
             try:
@@ -458,7 +450,6 @@ async def deliver_alerts():
         except Exception:
 
             logger.exception("Delivery worker error")
-
             await asyncio.sleep(5)
 
 
@@ -470,24 +461,15 @@ async def deliver_alerts():
 async def startup():
 
     if not bot:
-
-        raise RuntimeError(
-            "TELEGRAM_BOT_TOKEN is missing"
-        )
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is missing")
 
     if not SECRET:
-
-        raise RuntimeError(
-            "TELEGRAM_WEBHOOK_SECRET is missing"
-        )
+        raise RuntimeError("TELEGRAM_WEBHOOK_SECRET is missing")
 
     base_url = os.getenv("RENDER_EXTERNAL_URL")
 
     if not base_url:
-
-        raise RuntimeError(
-            "RENDER_EXTERNAL_URL is missing"
-        )
+        raise RuntimeError("RENDER_EXTERNAL_URL is missing")
 
     await initialize_database()
 
@@ -556,15 +538,12 @@ async def shutdown():
             task.cancel()
 
             try:
-
                 await task
 
             except asyncio.CancelledError:
-
                 pass
 
     if bot:
-
         await bot.session.close()
 
     await engine.dispose()
@@ -622,8 +601,6 @@ async def weather_test():
 
         alerts = await get_weather_alerts()
 
-        # Inspect the actual Python text returned by weather.py.
-
         for alert in alerts:
 
             summary = alert.get("summary", "")
@@ -643,9 +620,6 @@ async def weather_test():
             "alerts": alerts
         }
 
-        # Explicit JSON serialization.
-        # Non-ASCII characters are represented as Unicode escapes.
-
         json_content = json.dumps(
             result,
             ensure_ascii=True,
@@ -664,6 +638,140 @@ async def weather_test():
         raise HTTPException(
             status_code=502,
             detail=f"Weather feed error: {type(error).__name__}"
+        )
+
+
+# ==================================
+# PROTECTED DATABASE ENCODING REPAIR
+# ==================================
+
+@app.post("/repair-encoding")
+async def repair_encoding(
+    x_mmo_repair_secret: str = Header(None)
+):
+
+    # Protect this operation using the existing secret.
+
+    if not SECRET or x_mmo_repair_secret != SECRET:
+
+        raise HTTPException(
+            status_code=403,
+            detail="Invalid repair authorization"
+        )
+
+    try:
+
+        # Fetch the current official MMS feed.
+
+        alerts = await get_weather_alerts()
+
+        if not alerts:
+
+            raise HTTPException(
+                status_code=502,
+                detail="MMS returned no alerts. No database changes made."
+            )
+
+        source_alerts = {
+            alert["id"]: alert
+            for alert in alerts
+            if alert.get("id")
+        }
+
+        if not source_alerts:
+
+            raise HTTPException(
+                status_code=502,
+                detail="No valid alert IDs found. No database changes made."
+            )
+
+        updated_count = 0
+        unchanged_count = 0
+        missing_count = 0
+
+        async with SessionLocal() as session:
+
+            result = await session.execute(
+
+                select(WeatherAlert)
+
+                .where(
+                    WeatherAlert.id.in_(
+                        list(source_alerts.keys())
+                    )
+                )
+
+            )
+
+            stored_alerts = result.scalars().all()
+
+            for stored in stored_alerts:
+
+                official = source_alerts.get(stored.id)
+
+                if official is None:
+                    continue
+
+                correct_title = (
+                    official.get("title")
+                    or stored.title
+                )
+
+                correct_summary = (
+                    official.get("summary")
+                    or stored.summary
+                )
+
+                if (
+                    stored.title != correct_title
+                    or stored.summary != correct_summary
+                ):
+
+                    stored.title = correct_title
+                    stored.summary = correct_summary
+
+                    updated_count += 1
+
+                else:
+
+                    unchanged_count += 1
+
+            missing_count = (
+                len(source_alerts) - len(stored_alerts)
+            )
+
+            await session.commit()
+
+        logger.info(
+            "MMO ENCODING REPAIR COMPLETE: "
+            "Updated=%s, Unchanged=%s, Missing=%s",
+            updated_count,
+            unchanged_count,
+            missing_count
+        )
+
+        return {
+            "status": "completed",
+            "operation": "database_text_encoding_repair",
+            "source": "Maldives Meteorological Service",
+            "updated_records": updated_count,
+            "unchanged_records": unchanged_count,
+            "not_found_in_database": missing_count,
+            "telegram_messages_sent": 0,
+            "alert_ids_preserved": True,
+            "delivery_records_changed": False
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception:
+
+        logger.exception("MMO encoding repair failed")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Database encoding repair failed"
         )
 
 
@@ -797,11 +905,9 @@ async def telegram_test(
 ):
 
     if not SECRET or x_mmo_test_secret != SECRET:
-
         raise HTTPException(status_code=403)
 
     if not bot:
-
         raise HTTPException(status_code=503)
 
     try:
@@ -849,11 +955,9 @@ async def telegram_webhook(
         not SECRET
         or x_telegram_bot_api_secret_token != SECRET
     ):
-
         raise HTTPException(status_code=403)
 
     if not bot:
-
         raise HTTPException(status_code=503)
 
     data = await request.json()
@@ -1023,7 +1127,6 @@ async def public_alert_detail(
         }
 
     except HTTPException:
-
         raise
 
     except Exception:
