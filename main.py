@@ -3,11 +3,14 @@ import os
 import asyncio
 import logging
 import calendar
+import json
 
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 from fastapi import FastAPI, Request, HTTPException, Header
+from fastapi.responses import Response
+
 from aiogram import Bot
 from aiogram.types import Update
 from aiogram.exceptions import (
@@ -60,7 +63,7 @@ bot = Bot(token=TOKEN) if TOKEN else None
 
 app = FastAPI(
     title="Maldives Meteorological Organization",
-    version="2.2.0"
+    version="2.3.0"
 )
 
 
@@ -488,8 +491,8 @@ async def startup():
 
     await initialize_database()
 
-    # Mark interrupted deliveries for manual review.
-    # Do not automatically resend potentially delivered alerts.
+    # Interrupted deliveries require manual review.
+    # Never automatically resend uncertain deliveries.
 
     async with SessionLocal() as session:
 
@@ -609,6 +612,7 @@ async def about():
 
 # ==================================
 # WEATHER FEED TEST
+# ENCODING DIAGNOSTICS
 # ==================================
 
 @app.get("/weather-test")
@@ -618,11 +622,40 @@ async def weather_test():
 
         alerts = await get_weather_alerts()
 
-        return {
+        # Inspect the actual Python text returned by weather.py.
+
+        for alert in alerts:
+
+            summary = alert.get("summary", "")
+
+            if "KAANI" in summary.upper():
+
+                logger.info(
+                    "MMO ROUTE DIAGNOSTIC - Python summary: %r",
+                    summary
+                )
+
+                break
+
+        result = {
             "source": "Maldives Meteorological Service",
             "alert_count": len(alerts),
             "alerts": alerts
         }
+
+        # Explicit JSON serialization.
+        # Non-ASCII characters are represented as Unicode escapes.
+
+        json_content = json.dumps(
+            result,
+            ensure_ascii=True,
+            allow_nan=False
+        )
+
+        return Response(
+            content=json_content,
+            media_type="application/json"
+        )
 
     except Exception as error:
 
