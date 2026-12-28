@@ -22,11 +22,9 @@ async def get_weather_alerts():
         response = await client.get(MMS_ALERT_FEED)
         response.raise_for_status()
 
-    # Explicitly decode the RSS feed as UTF-8.
-    xml_text = response.content.decode("utf-8-sig")
-
-    # Parse the already-decoded text.
-    feed = feedparser.parse(xml_text)
+    # Pass the original bytes to Feedparser.
+    # This allows it to detect the XML feed's declared encoding.
+    feed = feedparser.parse(response.content)
 
     alerts = []
 
