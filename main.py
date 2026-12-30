@@ -4,6 +4,7 @@ import asyncio
 import logging
 import calendar
 import json
+import secrets
 
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -61,7 +62,7 @@ bot = Bot(token=TOKEN) if TOKEN else None
 
 app = FastAPI(
     title="Maldives Meteorological Organization",
-    version="2.4.0"
+    version="2.5.0"
 )
 
 
@@ -642,6 +643,139 @@ async def weather_test():
 
 
 # ==================================
+# PROTECTED DATABASE BACKUP
+# ==================================
+
+@app.post("/database-backup")
+async def database_backup(
+    x_mmo_backup_secret: str = Header(None)
+):
+
+    # Authorization uses the existing Render secret.
+    # Never write the secret into logs or the backup.
+
+    if (
+        not SECRET
+        or not x_mmo_backup_secret
+        or not secrets.compare_digest(
+            x_mmo_backup_secret,
+            SECRET
+        )
+    ):
+
+        raise HTTPException(
+            status_code=403,
+            detail="Invalid backup authorization"
+        )
+
+    try:
+
+        async with SessionLocal() as session:
+
+            alert_result = await session.execute(
+                select(WeatherAlert).order_by(
+                    WeatherAlert.created_at,
+                    WeatherAlert.id
+                )
+            )
+
+            delivery_result = await session.execute(
+                select(AlertDelivery).order_by(
+                    AlertDelivery.created_at,
+                    AlertDelivery.alert_id
+                )
+            )
+
+            weather_alerts = alert_result.scalars().all()
+            alert_deliveries = delivery_result.scalars().all()
+
+        backup_data = {
+            "project": "MMO",
+            "backup_format_version": 1,
+            "exported_at_utc": datetime.now(
+                timezone.utc
+            ).isoformat(),
+            "weather_alert_count": len(weather_alerts),
+            "alert_delivery_count": len(alert_deliveries),
+
+            "weather_alerts": [
+                {
+                    "id": record.id,
+                    "title": record.title,
+                    "summary": record.summary,
+                    "link": record.link,
+                    "published": record.published,
+                    "created_at": (
+                        record.created_at.isoformat()
+                        if record.created_at
+                        else None
+                    )
+                }
+                for record in weather_alerts
+            ],
+
+            "alert_deliveries": [
+                {
+                    "alert_id": record.alert_id,
+                    "status": record.status,
+                    "attempts": record.attempts,
+                    "last_error": record.last_error,
+                    "telegram_message_id": record.telegram_message_id,
+                    "created_at": (
+                        record.created_at.isoformat()
+                        if record.created_at
+                        else None
+                    ),
+                    "sent_at": (
+                        record.sent_at.isoformat()
+                        if record.sent_at
+                        else None
+                    ),
+                    "last_attempt_at": (
+                        record.last_attempt_at.isoformat()
+                        if record.last_attempt_at
+                        else None
+                    )
+                }
+                for record in alert_deliveries
+            ]
+        }
+
+        backup_json = json.dumps(
+            backup_data,
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False
+        )
+
+        logger.info(
+            "MMO database backup exported. "
+            "Weather alerts: %s | Delivery records: %s",
+            len(weather_alerts),
+            len(alert_deliveries)
+        )
+
+        return Response(
+            content=backup_json,
+            media_type="application/json",
+            headers={
+                "Content-Disposition": (
+                    'attachment; filename="mmo-database-backup.json"'
+                )
+            }
+        )
+
+    except Exception:
+
+        logger.exception("MMO database backup failed")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Database backup failed"
+        )
+
+
+# ==================================
 # PROTECTED DATABASE ENCODING REPAIR
 # ==================================
 
@@ -649,8 +783,6 @@ async def weather_test():
 async def repair_encoding(
     x_mmo_repair_secret: str = Header(None)
 ):
-
-    # Protect this operation using the existing secret.
 
     if not SECRET or x_mmo_repair_secret != SECRET:
 
@@ -660,8 +792,6 @@ async def repair_encoding(
         )
 
     try:
-
-        # Fetch the current official MMS feed.
 
         alerts = await get_weather_alerts()
 
@@ -700,7 +830,6 @@ async def repair_encoding(
                         list(source_alerts.keys())
                     )
                 )
-
             )
 
             stored_alerts = result.scalars().all()
